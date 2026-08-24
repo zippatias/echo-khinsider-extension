@@ -693,26 +693,26 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
 
             if (maxPage <= 1) {
                 val items = enrichWithCovers(parseAlbumList(html, 600, skipFirst))
-                return@Feed listOf<Shelf>(Shelf.Lists.Items(id = "single", title = "", list = items)).toFeedData()
-            }
-
-            val categories = (1..maxPage).map { page ->
-                Shelf.Category(
-                    id = "pg_$page",
-                    title = page.toString(),
-                    feed = singlePageFeed(path, page, skipFirst)
+                listOf<Shelf>(Shelf.Lists.Items(id = "single", title = "", list = items)).toFeedData<Shelf>()
+            } else {
+                val categories = (1..maxPage).map { page ->
+                    Shelf.Category(
+                        id = "pg_$page",
+                        title = page.toString(),
+                        feed = singlePageFeed(path, page, skipFirst)
+                    )
+                }
+                listOf<Shelf>(
+                    Shelf.Lists.Categories(
+                        id = "page_buttons",
+                        title = "Page 1…$maxPage",
+                        list = categories,
+                        type = Shelf.Lists.Type.Grid
+                    )
+                ).toFeedData<Shelf>(
+                    buttons = Feed.Buttons(showSearch = true, showSort = false, showPlayAndShuffle = false)
                 )
             }
-            listOf<Shelf>(
-                Shelf.Lists.Categories(
-                    id = "page_buttons",
-                    title = "Page 1…$maxPage",
-                    list = categories,
-                    type = Shelf.Lists.Type.Grid
-                )
-            ).toFeedData(
-                buttons = Feed.Buttons(showSearch = true, showSort = false, showPlayAndShuffle = false)
-            )
         }
     }
 
@@ -723,7 +723,7 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
             val items = enrichWithCovers(parseAlbumList(html, 600, if (page == 1) skipFirst else 0))
             val shelves = if (items.isEmpty()) emptyList()
             else listOf(Shelf.Lists.Items(id = "pg_$page", title = "${t("page")} $page", list = items))
-            shelves.toFeedData()
+            shelves.toFeedData<Shelf>()
         }
     }
 
@@ -748,9 +748,7 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
             id = "top_${path.substringAfterLast('/')}",
             title = title,
             list = emptyList(),
-            more = Feed(emptyList()) {
-                pagedWithButtons(path, preview).toFeedData()
-            }
+            more = pagedWithButtons(path, preview)
         )
     }
 
@@ -761,9 +759,7 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
             id = id,
             title = title,
             list = albums,
-            more = Feed(emptyList()) {
-                pagedWithButtons(path, preview).toFeedData()
-            }
+            more = pagedWithButtons(path, preview)
         )
     }
 
@@ -823,7 +819,7 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
                     list = letters,
                     type = Shelf.Lists.Type.Grid
                 )
-            ).toFeedData(
+            ).toFeedData<Shelf>(
                 buttons = Feed.Buttons(showSearch = false, showSort = false, showPlayAndShuffle = false)
             )
         }
