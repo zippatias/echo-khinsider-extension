@@ -467,7 +467,6 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
             if (hasFlac) {
                 streamables.add(Streamable.server(id = "$pageUrl#flac", quality = 7, title = "FLAC"))
             }
-            // Riordina in base alla preferenza
             val sorted = if (preferFlac) {
                 streamables.sortedByDescending { it.title == "FLAC" }
             } else {
@@ -687,7 +686,6 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
     private fun pagedWithButtons(
         path: String,
         skipFirst: Int = 0,
-        titlePrefix: String = "Page"
     ): Feed<Shelf> {
         return Feed(emptyList()) {
             val html = khinsiderGet("$KHI$path")
@@ -696,7 +694,7 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
             if (maxPage <= 1) {
                 val items = enrichWithCovers(parseAlbumList(html, 600, skipFirst))
                 return@Feed PagedData.Single {
-                    listOf(Shelf.Lists.Items(id = "single", title = "", list = items))
+                    listOf<Shelf>(Shelf.Lists.Items(id = "single", title = "", list = items))
                 }.toFeedData()
             }
 
@@ -708,10 +706,10 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
                 )
             }
             PagedData.Single {
-                listOf(
+                listOf<Shelf>(
                     Shelf.Lists.Categories(
                         id = "page_buttons",
-                        title = "$titlePrefix 1…$maxPage",
+                        title = "Page 1…$maxPage",
                         list = categories,
                         type = Shelf.Lists.Type.Grid
                     )
@@ -742,7 +740,7 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
                 Shelf.Category(
                     id = "cat_${path.substringAfterLast('/')}",
                     title = name,
-                    feed = pagedWithButtons(path, 12, title = name)
+                    feed = pagedWithButtons(path, 12)
                 )
             },
             type = Shelf.Lists.Type.Grid,
@@ -755,7 +753,7 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
             title = title,
             list = emptyList(),
             more = Feed(emptyList()) {
-                pagedWithButtons(path, preview, title = title).toFeedData()
+                pagedWithButtons(path, preview).toFeedData()
             }
         )
     }
@@ -768,7 +766,7 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
             title = title,
             list = albums,
             more = Feed(emptyList()) {
-                pagedWithButtons(path, preview, title = title).toFeedData()
+                pagedWithButtons(path, preview).toFeedData()
             }
         )
     }
@@ -823,7 +821,7 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
         }
         return Feed(emptyList()) {
             PagedData.Single {
-                listOf(
+                listOf<Shelf>(
                     Shelf.Lists.Categories(
                         id = "alpha_grid",
                         title = "A – Z",
@@ -854,7 +852,6 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
                     maxPage = footerMaxPage(html) ?: 1
                 }
 
-                // Parsing e filtro per lettera (il sito restituisce solo quella lettera, ma teniamo per sicurezza)
                 val raw = parseAlbumList(html, Int.MAX_VALUE, 0)
                 val filtered = raw.filter {
                     it.title.firstOrNull()?.equals(letter, ignoreCase = true) == true
@@ -1333,7 +1330,6 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
             if (hasFlac) {
                 streamables.add(Streamable.server(id = "$trackHref#flac", quality = 7, title = "FLAC"))
             }
-            // Riordina in base alla preferenza
             val sorted = if (preferFlac) {
                 streamables.sortedByDescending { it.title == "FLAC" }
             } else {
