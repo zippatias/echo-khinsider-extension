@@ -61,8 +61,6 @@ import java.util.concurrent.TimeUnit
 
 class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, AlbumClient, TrackClient, LibraryFeedClient, LoginClient.CustomInput, LikeClient, SaveClient, ShareClient, PlaylistClient, PlaylistEditClient, PlaylistEditPrivacyClient {
 
-    // Timeout generosi: le pagine di browse arrivano a 300KB+ (es. Android, 327KB)
-    // e con i timeout di default OkHttp (10s) scattava il timeout -> "vuoto" sistematico.
     private val client = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -76,47 +74,49 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
         .build()
     private var setting: Settings? = null
     private val audioCache = mutableMapOf<String, String>()
-    private val coverCache = mutableMapOf<String, String>()          // albumId -> URL originale (taglia applicata all'uso)
-    private val coverEnrichLimit = 30                                 // max copertine dal mirror per scaffale
+    private val coverCache = mutableMapOf<String, String>()
+    private val coverEnrichLimit = 30
     private val UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36"
 
-    // ---------- Preferiti (sito) ----------
-    private val favoriteSlugs = mutableSetOf<String>()          // id album (slug) attualmente nei preferiti
-    private val slugToAlbumId = mutableMapOf<String, String>()  // slug -> albumid numerico (dai preferiti del sito)
-    private val cachedFavorites = mutableListOf<Album>()        // lista completa dei preferiti per la Libreria (cache)
-    private var favoritesLoaded = false                          // set già sincronizzato con /cp/favorites?
+    // ---------- Preferiti ----------
+    private val favoriteSlugs = mutableSetOf<String>()
+    private val slugToAlbumId = mutableMapOf<String, String>()
+    private val cachedFavorites = mutableListOf<Album>()
+    private var favoritesLoaded = false
     private val albumIdCache = object : LinkedHashMap<String, String>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 20
     }
 
-    // ---------- Playlist (sito, PRO) ----------
+    // ---------- Playlist ----------
     private val cachedPlaylists = mutableListOf<Playlist>()
     private var playlistsLoaded = false
-        private val songIdCache = mutableMapOf<String, String>()    // path traccia normalizzato -> songid numerico
-    private var songAddEndpoint: String? = null                 // endpoint di aggiunta trovato (cache)
+    private val songIdCache = mutableMapOf<String, String>()
+    private var songAddEndpoint: String? = null
     private var songAddParam1: String = "playlistid"
     private var songAddParam2: String = "songid"
-    // Combinazioni (endpoint, nome param playlist, nome param traccia) da provare:
-    // il JS del sito è impacchettato, quindi proviamo finché il server risponde "1".
-private val songAddCandidates = listOf(
-    "popup_toggle" to ("playlistid" to "songid"),   // ✅ endpoint reale (verificato dal Network del browser)
-    "song_add" to ("playlistid" to "songid"),
-    "song_add" to ("g" to "s"),
-    "add_song" to ("playlistid" to "songid"),
-    "add_song" to ("g" to "s"),
-    "song_add_to" to ("playlistid" to "songid"),
-    "add_track" to ("playlistid" to "songid"),
-    "playlist_add" to ("playlistid" to "songid"),
-    "push" to ("g" to "s"),
-    "popup_list" to ("g" to "s"),
-)
+    private val songAddCandidates = listOf(
+        "popup_toggle" to ("playlistid" to "songid"),
+        "song_add" to ("playlistid" to "songid"),
+        "song_add" to ("g" to "s"),
+        "add_song" to ("playlistid" to "songid"),
+        "add_song" to ("g" to "s"),
+        "song_add_to" to ("playlistid" to "songid"),
+        "add_track" to ("playlistid" to "songid"),
+        "playlist_add" to ("playlistid" to "songid"),
+        "push" to ("g" to "s"),
+        "popup_list" to ("g" to "s"),
+    )
 
-    // ---------- Cronologia locale (volatile, in memoria) ----------
-    private val localHistory = LinkedHashMap<String, Pair<Long, Album>>()   // id -> (timestamp, album)
+    // ---------- Cronologia ----------
+    private val localHistory = LinkedHashMap<String, Pair<Long, Album>>()
     private val historyMax = 40
 
-    // ---------- Impostazioni copertine ----------
+    // ---------- Cache album meta ----------
+    private val albumMetaCache = object : LinkedHashMap<String, JsonObject>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, JsonObject>?): Boolean = size > 20
+    }
 
+    // ---------- Impostazioni ----------
     override suspend fun getSettingItems(): List<Setting> {
         val options = listOf(t("small"), t("medium"), t("large"))
         val values = listOf("small", "medium", "full")
@@ -153,11 +153,18 @@ private val songAddCandidates = listOf(
                 values,
                 sizeIndex(trackCoverSize),
             ),
+            SettingList(
+                t("audio_label"),
+                "audio_pref",
+                t("audio_desc"),
+                listOf("MPEG", "FLAC"),
+                listOf("mpeg", "flac"),
+                audioPrefIndex(),
+            ),
         )
     }
 
-    // ---------- Lingua interfaccia (IT / EN / JA) ----------
-
+    // ---------- Lingua ----------
     private val uiStrings: Map<String, Map<String, String>> = mapOf(
         "it" to mapOf(
             "home" to "Home", "top" to "Top", "console" to "Console", "tipo" to "Tipo",
@@ -178,6 +185,9 @@ private val songAddCandidates = listOf(
             "cover_tracks" to "Copertine dei brani",
             "cover_tracks_desc" to "Le miniature nella lista tracce e l'immagine nella schermata di riproduzione.",
             "small" to "Piccola", "medium" to "Media", "large" to "Grande",
+            "audio_label" to "Qualità audio preferita",
+            "audio_desc" to "MPEG o FLAC (se disponibile).",
+            "browse" to "A–Z",
         ),
         "en" to mapOf(
             "home" to "Home", "top" to "Top", "console" to "Consoles", "tipo" to "By Type",
@@ -198,6 +208,9 @@ private val songAddCandidates = listOf(
             "cover_tracks" to "Track covers",
             "cover_tracks_desc" to "The thumbnails in the track list and the image in the player screen.",
             "small" to "Small", "medium" to "Medium", "large" to "Large",
+            "audio_label" to "Preferred audio quality",
+            "audio_desc" to "MPEG or FLAC (if available).",
+            "browse" to "A–Z",
         ),
         "ja" to mapOf(
             "home" to "ホーム", "top" to "トップ", "console" to "コンソール", "tipo" to "タイプ",
@@ -218,25 +231,25 @@ private val songAddCandidates = listOf(
             "cover_tracks" to "トラックのカバー",
             "cover_tracks_desc" to "トラック一覧のサムネイルと再生画面の画像。",
             "small" to "小", "medium" to "中", "large" to "大",
+            "audio_label" to "優先オーディオ品質",
+            "audio_desc" to "MPEG または FLAC（利用可能な場合）。",
+            "browse" to "A–Z",
         ),
     )
 
     private val lang get() = runCatching { setting?.getString("lang") }.getOrNull() ?: "it"
-
     private fun langIndex(): Int = when (lang) { "en" -> 1; "ja" -> 2; else -> 0 }
-
     private fun t(key: String): String = uiStrings[lang]?.get(key) ?: uiStrings["it"]?.get(key) ?: key
 
     private val shelfCoverSize get() = sizeSetting("cover_size_shelves", "medium")
     private val albumCoverSize get() = sizeSetting("cover_size_album", "full")
     private val trackCoverSize get() = sizeSetting("cover_size_tracks", "full")
 
-    /** Legge la taglia salvata, con fallback sul valore di default. */
     private fun sizeSetting(id: String, default: String): String {
         val raw = runCatching { setting?.getString(id) }.getOrNull()
         return when (raw) {
             "small", "medium", "full" -> raw
-            "0" -> "small"   // vecchi valori salvati come indice
+            "0" -> "small"
             "1" -> "medium"
             "2" -> "full"
             else -> default
@@ -249,12 +262,19 @@ private val songAddCandidates = listOf(
         else -> 1
     }
 
+    private fun audioPrefIndex(): Int = when (runCatching { setting?.getString("audio_pref") }.getOrNull()) {
+        "flac" -> 1
+        else -> 0
+    }
+
+    private val preferFlac: Boolean
+        get() = runCatching { setting?.getString("audio_pref") == "flac" }.getOrDefault(false)
+
     override fun setSettings(settings: Settings) {
         setting = settings
     }
 
-    // ---------- API (mirror) ----------
-
+    // ---------- API mirror ----------
     private val baseUrl = "https://khinsider.squid.wtf"
 
     private fun apiUrl(path: String, query: Map<String, String> = emptyMap()): String {
@@ -279,7 +299,6 @@ private val songAddCandidates = listOf(
         return response.body?.string() ?: throw Exception("Risposta vuota")
     }
 
-    /** GET di sola verifica: restituisce lo status code (HTTP 2xx/3xx = ok). */
     private suspend fun httpGetStatus(url: String, cookie: String?): Int {
         val builder = Request.Builder().url(url).header("User-Agent", UA)
         if (cookie != null) builder.header("Cookie", cookie)
@@ -289,15 +308,10 @@ private val songAddCandidates = listOf(
         return code
     }
 
-    /**
-     * GET con header AJAX (X-Requested-With: XMLHttpRequest): il sito risponde JSON
-     * ("1" = successo) SOLO alle richieste che hanno questo header, come quelle che
-     * fa jQuery ($.get) nella pagina. Restituisce (status, corpo).
-     */
     private suspend fun ajaxGetStatus(url: String, cookie: String?): Pair<Int, String> {
         val builder = Request.Builder().url(url)
             .header("User-Agent", UA)
-            .header("Referer", "$KHI/")                       // alcuni endpoint validano la provenienza
+            .header("Referer", "$KHI/")
             .header("X-Requested-With", "XMLHttpRequest")
         if (cookie != null) builder.header("Cookie", cookie)
         val response = client.newCall(builder.build()).await()
@@ -307,7 +321,6 @@ private val songAddCandidates = listOf(
         return code to body
     }
 
-    /** Retry con backoff: 3 tentativi, attesa 500ms/1s tra i tentativi. */
     private suspend fun <T> withRetry(attempts: Int = 3, block: suspend () -> T): T {
         var last: Exception? = null
         repeat(attempts) { i ->
@@ -321,23 +334,10 @@ private val songAddCandidates = listOf(
         throw last ?: Exception("Errore sconosciuto")
     }
 
-    /**
-     * Normalizza un URL già percent-encoded (possibilmente DUE volte, come li
-     * restituisce il sito: %20 -> %2520 nell'HTML). Due decodifiche sono sicure
-     * anche su URL singolarmente codificati (la seconda non cambia nulla).
-     */
     private fun decodeAll(url: String): String = URLDecoder.decode(URLDecoder.decode(url, "UTF-8"), "UTF-8")
-
-    /** Path di una traccia normalizzato (senza scheme/host, decodificato): usato per i confronti. */
     private fun trackPath(url: String): String? =
         Regex("""/game-soundtracks/album/[^?#]+""").find(decodeAll(url))?.value
 
-    /**
-     * URL immagine via proxy del mirror, nella dimensione richiesta:
-     * "small" = /thumbs_small/, "medium" = /thumbs/, "full" = originale.
-     * La stessa taglia produce sempre lo stesso URL: se due impostazioni
-     * coincidono, Echo riusa l'immagine già scaricata (cache per URL).
-     */
     private fun imageUrl(raw: String?, size: String): String? {
         if (raw.isNullOrBlank()) return null
         val clean = raw.replace("/thumbs_small/", "/").replace("/thumbs/", "/")
@@ -350,16 +350,15 @@ private val songAddCandidates = listOf(
     }
 
     private fun downloadUrl(target: String): String {
-    return baseUrl.toHttpUrl().newBuilder()
-        .addPathSegment("api")
-        .addPathSegment("download")
-        .addEncodedQueryParameter("url", target)
-        .build()
-        .toString()
-}
+        return baseUrl.toHttpUrl().newBuilder()
+            .addPathSegment("api")
+            .addPathSegment("download")
+            .addEncodedQueryParameter("url", target)
+            .build()
+            .toString()
+    }
 
     // ---------- Helper JSON ----------
-
     private fun JsonObject.str(key: String): String? =
         runCatching { this[key]?.jsonPrimitive?.content }.getOrNull()
 
@@ -393,39 +392,25 @@ private val songAddCandidates = listOf(
         Regex("""<[^>]+>""").replace(raw, " ").replace(Regex("""\s+"""), " ").trim()
 
     // ---------- Risoluzione audio ----------
-
-    /**
-     * Trova il link diretto (MP3/FLAC) di una traccia. Prima prova la pagina
-     * download via mirror, poi la pagina traccia direttamente sul sito.
-     * Con retry e messaggio diagnostico (URL + status) in caso di fallimento.
-     */
     private suspend fun resolveAudio(pageUrl: String, format: String = "mp3"): String {
-    val ext = if (format.equals("flac", true)) "flac" else "mp3"
-    val regex = Regex("href=[\"']([^\"']+\\.$ext)[\"']", RegexOption.IGNORE_CASE)
-    val html = withRetry {
-        runCatching { getText(downloadUrl(pageUrl)) }.getOrElse {
-            // Fallback: usa l'URL così com'è (già doppiamente codificato) direttamente sul sito
-            val directUrl = "$KHI$pageUrl"
-            val fallbackHtml = khinsiderGet(directUrl)
-            if (fallbackHtml.isBlank()) throw Exception("Pagina download vuota per $pageUrl")
-            fallbackHtml
+        val ext = if (format.equals("flac", true)) "flac" else "mp3"
+        val regex = Regex("href=[\"']([^\"']+\\.$ext)[\"']", RegexOption.IGNORE_CASE)
+        val html = withRetry {
+            runCatching { getText(downloadUrl(pageUrl)) }.getOrElse {
+                val directUrl = "$KHI$pageUrl"
+                val fallbackHtml = khinsiderGet(directUrl)
+                if (fallbackHtml.isBlank()) throw Exception("Pagina download vuota per $pageUrl")
+                fallbackHtml
+            }
         }
+        val candidates = regex.findAll(html).map { it.groupValues[1] }.toList()
+        val link = candidates.firstOrNull { it.contains("vgmtreasurechest.com") }
+            ?: candidates.firstOrNull()
+            ?: throw Exception("Link $ext non trovato nella pagina $pageUrl")
+        return if (link.startsWith("http")) link else "https://downloads.khinsider.com$link"
     }
-    val candidates = regex.findAll(html).map { it.groupValues[1] }.toList()
-    println("🔍 resolveAudio: candidates trovati = $candidates")
-
-    val link = candidates.firstOrNull { it.contains("vgmtreasurechest.com") }
-        ?: candidates.firstOrNull()
-        ?: throw Exception("Link $ext non trovato nella pagina $pageUrl (HTTP ok ma struttura cambiata?)")
-    println("🔍 resolveAudio: link scelto = $link")
-
-    val result = if (link.startsWith("http")) link else "https://downloads.khinsider.com$link"
-    println("🔍 resolveAudio: risultato restituito = $result")
-    return result
-}
 
     // ---------- Conversione modelli ----------
-
     private fun JsonObject.toAlbumItem(): Album? {
         val title = str("title")?.takeIf { it.isNotBlank() } ?: return null
         val id = albumPathOf(str("albumId") ?: str("id") ?: str("url")) ?: return null
@@ -476,11 +461,18 @@ private val songAddCandidates = listOf(
             val title = o.str("title") ?: return@mapNotNull null
             val pageUrl = o.str("url") ?: return@mapNotNull null
             val quality = qualityOf(o.str("bitrate"))
-            val streamables = listOf(
-                Streamable.server(id = pageUrl, quality = quality, title = "MP3")
-            ) + if (hasFlac) {
-                listOf(Streamable.server(id = "$pageUrl#flac", quality = 7, title = "FLAC"))
-            } else emptyList()
+            val streamables = mutableListOf(
+                Streamable.server(id = pageUrl, quality = quality, title = "MPEG")
+            )
+            if (hasFlac) {
+                streamables.add(Streamable.server(id = "$pageUrl#flac", quality = 7, title = "FLAC"))
+            }
+            // Riordina in base alla preferenza
+            val sorted = if (preferFlac) {
+                streamables.sortedByDescending { it.title == "FLAC" }
+            } else {
+                streamables.sortedBy { it.title == "FLAC" }
+            }
             Track(
                 id = pageUrl,
                 title = title,
@@ -490,38 +482,22 @@ private val songAddCandidates = listOf(
                 duration = parseDuration(o.str("duration")),
                 albumOrderNumber = o.str("number")?.toLongOrNull(),
                 isShareable = true,
-                streamables = streamables
+                streamables = sorted
             )
         }
     }
 
-    // ---------- LE SEZIONI DEL SITO ----------
-
+    // ---------- Sito ----------
     private val KHI = "https://downloads.khinsider.com"
 
-    /**
-     * Costruisce un URL assoluto verso il sito a partire da un path DECODIFICATO
-     * (caratteri letterali, es. "#", spazi). A differenza della concatenazione
-     * grezza "$KHI$path", ogni segmento viene qui codificato correttamente da
-     * OkHttp una sola volta: niente più troncamento sul "#" (interpretato come
-     * fragment da Request.Builder().url()) e niente doppia codifica.
-     * Se il path è già un URL assoluto, viene restituito invariato — questo
-     * evita "https://downloads.khinsider.comhttps://...".
-     */
     private fun khiUrl(rawPath: String): String {
-        println("🔗 khiUrl: rawPath = $rawPath")
-        if (rawPath.startsWith("http")) {
-            println("🔗 khiUrl: rawPath è già assoluto, restituisco invariato")
-            return rawPath
-        }
+        if (rawPath.startsWith("http")) return rawPath
         val builder = KHI.toHttpUrl().newBuilder()
         rawPath.split("/").filter { it.isNotEmpty() }.forEach { builder.addPathSegment(it) }
-        val result = builder.build().toString()
-        println("🔗 khiUrl: risultato = $result")
-        return result
+        return builder.build().toString()
     }
 
-    /** Lista completa delle piattaforme (fonte: /console-list, 65 voci). */
+    // ---------- Piattaforme e Tipi ----------
     private val platforms = listOf(
         "3DO" to "/game-soundtracks/3do",
         "3DS" to "/game-soundtracks/nintendo-3ds",
@@ -592,7 +568,6 @@ private val songAddCandidates = listOf(
         "Xbox Series X/S" to "/game-soundtracks/xbox-series-x",
     )
 
-    /** Voci "Tipo", più la sezione Anime Soundtracks (piattaforma con paginazione). */
     private val types = listOf(
         "Gamerips" to "/game-soundtracks/gamerips",
         "Soundtracks" to "/game-soundtracks/ost",
@@ -605,36 +580,24 @@ private val songAddCandidates = listOf(
     )
 
     // ---------- Helper scraping ----------
-
     private val albumLinkRegex =
         Regex("""<a href="/game-soundtracks/album/([^"/]+)/?"[^>]*>(.*?)</a>""", RegexOption.DOT_MATCHES_ALL)
 
-    /** Numero totale di pagine dal footer della pagina ("Page 1 of N" o max dei link ?page=). */
     private fun footerMaxPage(html: String): Int? =
         Regex("""Page\s+\d+\s+of\s+(\d+)""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)?.toIntOrNull()
             ?: Regex("""\?page=(\d+)""").findAll(html).mapNotNull { it.groupValues[1].toIntOrNull() }.maxOrNull()
 
-    /**
-     * GET del sito. LANCIA su errore (HTTP non-2xx, timeout, rete): così chi chiama
-     * può distinguere "richiesta fallita" da "nessun risultato" (vuoto reale).
-     */
     private suspend fun khinsiderGet(url: String, cookie: String? = null): String {
         val builder = Request.Builder().url(url)
-            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36")
+            .header("User-Agent", UA)
         if (cookie != null) builder.header("Cookie", cookie)
         val response = client.newCall(builder.build()).await()
         if (!response.isSuccessful) {
-            println("khinsider-http: ${response.code} per $url")
             throw Exception("HTTP ${response.code} per $url")
         }
         return response.body?.string() ?: ""
     }
 
-    /**
-     * Cerca la copertina di un album: prima dentro l'anchor (caso più semplice),
-     * poi nell'intera riga di tabella che contiene il link (la copertina è in una
-     * cella diversa da quella del titolo) e infine in una finestra attorno al link.
-     */
     private fun coverFromContext(html: String, matchStart: Int, matchEnd: Int): String? {
         val trStart = html.lastIndexOf("<tr", matchStart)
         val trEnd = html.indexOf("</tr>", matchEnd)
@@ -648,7 +611,6 @@ private val songAddCandidates = listOf(
         return imgs.lastOrNull { it.contains("soundtracks", true) || it.contains("thumbs", true) }
     }
 
-    /** Copertina originale dal mirror API, con cache in memoria (taglia applicata all'uso). */
     private suspend fun coverFromApi(id: String): String? {
         synchronized(coverCache) {
             coverCache[id]?.let { return it.ifEmpty { null } }
@@ -664,11 +626,6 @@ private val songAddCandidates = listOf(
         return cover
     }
 
-    /**
-     * Completa le copertine mancanti usando il mirror API, con richieste in parallelo
-     * (a gruppi di 6) su Dispatchers.Default per non bloccare la UI. Limitato a
-     * `coverEnrichLimit` album per chiamata, così il primo caricamento resta veloce.
-     */
     private suspend fun enrichWithCovers(albums: List<Album>): List<Album> {
         val missing = albums.filter { it.cover == null }.take(coverEnrichLimit)
         if (missing.isEmpty()) return albums
@@ -689,9 +646,8 @@ private val songAddCandidates = listOf(
         }
     }
 
-    /** Estrae gli album da HTML già scaricato (niente richieste extra). */
     private fun parseAlbumList(html: String, limit: Int = 30, skipFirst: Int = 0): List<Album> {
-        val albums = LinkedHashMap<String, Album>()   // niente duplicati
+        val albums = LinkedHashMap<String, Album>()
         for (match in albumLinkRegex.findAll(html)) {
             val slug = match.groupValues[1].trim()
             if (slug.isBlank()) continue
@@ -709,18 +665,12 @@ private val songAddCandidates = listOf(
                 isLikeable = true,
                 isShareable = true,
             )
-
             if (albums.size >= skipFirst + limit) break
         }
         val list = albums.values.toList()
         return if (skipFirst > 0) list.drop(skipFirst) else list
     }
 
-    /**
-     * Scarica e parsifica una lista di album. LANCIA su errore di rete/HTTP (distinto
-     * dal "vuoto vero": se il server risponde ma non ci sono album, ritorna lista vuota
-     * e scrive un log di debug).
-     */
     private suspend fun scrapeAlbumList(
         url: String,
         limit: Int = 30,
@@ -730,32 +680,60 @@ private val songAddCandidates = listOf(
         val html = khinsiderGet(url, cookie)
         if (html.isBlank()) throw Exception("Risposta vuota per $url")
         val parsed = parseAlbumList(html, limit, skipFirst)
-        if (parsed.isEmpty()) {
-            println("khinsider-scrape: 0 album da $url (${html.length} bytes)")
-        }
         return enrichWithCovers(parsed)
     }
 
-    private suspend fun albumsShelf(
-        id: String, title: String, path: String,
-        preview: Int = 12, cookie: String? = null,
-    ): Shelf? {
-        val albums = runCatching { scrapeAlbumList("$KHI$path", preview, cookie) }.getOrDefault(emptyList())
-        if (albums.isEmpty()) return null   // sezione vuota o non raggiungibile → non mostrarla
-        return Shelf.Lists.Items(
-            id = id,
-            title = title,
-            list = albums,
-        )
+    // ---------- PAGINAZIONE CON BOTTONI (generica) ----------
+    private fun pagedWithButtons(
+        path: String,
+        skipFirst: Int = 0,
+        titlePrefix: String = "Page"
+    ): Feed<Shelf> {
+        return Feed(emptyList()) {
+            val html = khinsiderGet("$KHI$path")
+            val maxPage = footerMaxPage(html) ?: 1
+
+            if (maxPage <= 1) {
+                val items = enrichWithCovers(parseAlbumList(html, 600, skipFirst))
+                return@Feed PagedData.Single {
+                    listOf(Shelf.Lists.Items(id = "single", title = "", list = items))
+                }.toFeedData()
+            }
+
+            val categories = (1..maxPage).map { page ->
+                Shelf.Category(
+                    id = "pg_$page",
+                    title = page.toString(),
+                    feed = singlePageFeed(path, page, skipFirst)
+                )
+            }
+            PagedData.Single {
+                listOf(
+                    Shelf.Lists.Categories(
+                        id = "page_buttons",
+                        title = "$titlePrefix 1…$maxPage",
+                        list = categories,
+                        type = Shelf.Lists.Type.Grid
+                    )
+                )
+            }.toFeedData(
+                buttons = Feed.Buttons(showSearch = true, showSort = false, showPlayAndShuffle = false)
+            )
+        }
     }
 
-    // ---------- CATEGORIE (Console / Tipo) — griglia di bottoni ----------
+    private fun singlePageFeed(path: String, page: Int, skipFirst: Int = 0): Feed<Shelf> {
+        return Feed(emptyList()) {
+            val url = if (page == 1) "$KHI$path" else "$KHI$path?page=$page"
+            val html = khinsiderGet(url)
+            val items = enrichWithCovers(parseAlbumList(html, 600, if (page == 1) skipFirst else 0))
+            val shelves = if (items.isEmpty()) emptyList()
+            else listOf(Shelf.Lists.Items(id = "pg_$page", title = "${t("page")} $page", list = items))
+            PagedData.Single { shelves }.toFeedData()
+        }
+    }
 
-    /**
-     * Griglia compatta di voci testuali (Shelf.Lists.Categories). Ogni voce è una
-     * Shelf.Category con feed on-demand: il contenuto viene caricato SOLO al tap,
-     * niente precaricamento di tutte le piattaforme.
-     */
+    // ---------- Piattaforme/Tipi con bottoni ----------
     private fun platformCategories(id: String, title: String, entries: List<Pair<String, String>>): Shelf.Lists.Categories =
         Shelf.Lists.Categories(
             id = id,
@@ -764,117 +742,45 @@ private val songAddCandidates = listOf(
                 Shelf.Category(
                     id = "cat_${path.substringAfterLast('/')}",
                     title = name,
-                    feed = platformFeed(path),
+                    feed = pagedWithButtons(path, 12, title = name)
                 )
             },
             type = Shelf.Lists.Type.Grid,
         )
 
-    /**
-     * Album di una pagina piattaforma/tipo, UN BLOCCO per pagina del sito,
-     * etichettato "Pagina N", con TUTTI gli album reali di quella pagina
-     * (il sito ne mostra ~460 per pagina; prima ne caricavamo solo 30 → troncamento).
-     * La "Top 12" del sito compare in cima a OGNI pagina: viene sempre saltata.
-     * Le pagine successive si caricano scorrendo fino in fondo (on-demand:
-     * per Windows = 96 pagine, caricare tutto subito non è sensato).
-     * Errori di rete/HTTP si propagano → Echo mostra "Errore di caricamento".
-     */
-    private fun platformPaged(path: String): PagedData<Shelf> {
-        var maxPage = 1
-        var firstPage = true
-        var prevFirst: String? = null
-        return PagedData.Continuous { key ->
-            val sitePage = key?.toIntOrNull() ?: 1
-            val url = if (sitePage == 1) "$KHI$path" else "$KHI$path?page=$sitePage"
-            val html = khinsiderGet(url)
-            if (firstPage) {
-                firstPage = false
-                maxPage = footerMaxPage(html) ?: 1
+    // ---------- TOP con bottoni ----------
+    private fun topPaged(path: String, title: String, preview: Int = 20): Shelf {
+        return Shelf.Lists.Items(
+            id = "top_${path.substringAfterLast('/')}",
+            title = title,
+            list = emptyList(),
+            more = Feed(emptyList()) {
+                pagedWithButtons(path, preview, title = title).toFeedData()
             }
-            val items = enrichWithCovers(parseAlbumList(html, 600, 12))
-            val first = items.firstOrNull()?.id
-            val shelves: List<Shelf> = if (items.isEmpty()) emptyList()
-            else listOf(
-                Shelf.Lists.Items(
-                    id = "pf-${path.substringAfterLast('/')}-p$sitePage",
-                    title = "${t("page")} $sitePage",
-                    list = items,
-                )
-            )
-            val next = when {
-                first == null || first == prevFirst -> null          // pagina vuota o ripetuta
-                sitePage < maxPage -> { prevFirst = first; (sitePage + 1).toString() }
-                else -> null
-            }
-            if (first != null) prevFirst = first
-            Page(shelves, next)
-        }
+        )
     }
 
-    /** Feed di una sezione con lente di ricerca nativa in alto a destra (filtra gli album caricati). */
-    private fun platformFeed(path: String): Feed<Shelf> =
-        Feed(emptyList()) {
-            platformPaged(path).toFeedData(
-                buttons = Feed.Buttons(showSearch = true, showSort = false, showPlayAndShuffle = false)
-            )
-        }
-
-    // ---------- TOP 100 / elenchi con "vedi tutto" ----------
-
-    /** Shelf di anteprima (20 voci) con feed "vedi tutto" paginato per la lista completa. */
     private suspend fun topShelf(id: String, title: String, path: String, preview: Int = 20): Shelf? {
         val albums = runCatching { scrapeAlbumList("$KHI$path", preview) }.getOrDefault(emptyList())
         if (albums.isEmpty()) return null
-        return Shelf.Lists.Items(id = id, title = title, list = albums, more = listMoreFeed(path, preview))
-    }
-
-    /**
-     * "Vedi tutto" di una lista: continua dalla fine dell'anteprima con TUTTI gli
-     * album di ogni pagina del sito, etichettati "Pagina N". Ferma su pagina vuota/ripetuta.
-     */
-    private fun listMorePaged(path: String, preview: Int): PagedData<Shelf> {
-        var maxPage = 1
-        var firstPage = true
-        var prevFirst: String? = null
-        return PagedData.Continuous { key ->
-            val sitePage = key?.toIntOrNull() ?: 1
-            val url = if (sitePage == 1) "$KHI$path" else "$KHI$path?page=$sitePage"
-            val html = khinsiderGet(url)
-            if (firstPage) {
-                firstPage = false
-                maxPage = footerMaxPage(html) ?: 1
+        return Shelf.Lists.Items(
+            id = id,
+            title = title,
+            list = albums,
+            more = Feed(emptyList()) {
+                pagedWithButtons(path, preview, title = title).toFeedData()
             }
-            val items = enrichWithCovers(parseAlbumList(html, 600, if (sitePage == 1) preview else 0))
-            val first = items.firstOrNull()?.id
-            val shelves: List<Shelf> = if (items.isEmpty()) emptyList()
-            else listOf(
-                Shelf.Lists.Items(
-                    id = "top-${path.substringAfterLast('/')}-p$sitePage",
-                    title = "${t("page")} $sitePage",
-                    list = items,
-                )
-            )
-            val next = when {
-                first == null || first == prevFirst -> null          // pagina vuota o ripetuta
-                sitePage < maxPage -> { prevFirst = first; (sitePage + 1).toString() }
-                else -> null
-            }
-            if (first != null) prevFirst = first
-            Page(shelves, next)
-        }
+        )
     }
-
-    private fun listMoreFeed(path: String, preview: Int): Feed<Shelf> =
-        Feed(emptyList()) { listMorePaged(path, preview).toFeedData() }
 
     // ---------- HOME ----------
-
     override suspend fun loadHomeFeed(): Feed<Shelf> {
         val tabs = listOf(
             Tab("home", t("home")),
             Tab("top", t("top")),
             Tab("console", t("console")),
             Tab("tipo", t("tipo")),
+            Tab("browse", t("browse")),
         )
         return Feed(tabs) { tab ->
             when (tab?.id) {
@@ -894,6 +800,7 @@ private val songAddCandidates = listOf(
                 "tipo" -> PagedData.Single {
                     listOf<Shelf>(platformCategories("tipo", t("tipo"), types))
                 }.toFeedData(buttons = Feed.Buttons(showSearch = true, showSort = false, showPlayAndShuffle = false))
+                "browse" -> alphabeticalFeed().toFeedData()
                 else -> PagedData.Single {
                     listOfNotNull(
                         albumsShelf("latest", t("latest"), "/", 20),
@@ -905,8 +812,85 @@ private val songAddCandidates = listOf(
         }
     }
 
-    // ---------- LOGIN (CustomInput: login programmatico XenForo, senza WebView) ----------
+    // ---------- ALFABETICO (A–Z) ----------
+    private fun alphabeticalFeed(): Feed<Shelf> {
+        val letters = ('A'..'Z').map { letter ->
+            Shelf.Category(
+                id = "letter_$letter",
+                title = letter.toString(),
+                feed = letterFeed(letter)
+            )
+        }
+        return Feed(emptyList()) {
+            PagedData.Single {
+                listOf(
+                    Shelf.Lists.Categories(
+                        id = "alpha_grid",
+                        title = "A – Z",
+                        list = letters,
+                        type = Shelf.Lists.Type.Grid
+                    )
+                )
+            }.toFeedData(
+                buttons = Feed.Buttons(showSearch = false, showSort = false, showPlayAndShuffle = false)
+            )
+        }
+    }
 
+    private fun letterFeed(letter: Char): Feed<Shelf> {
+        return Feed(emptyList()) {
+            var maxPage = 1
+            var firstPage = true
+            var prevFirst: String? = null
+            val path = "/game-soundtracks/browse/$letter"
+
+            val paged = PagedData.Continuous<Shelf> { key ->
+                val page = key?.toIntOrNull() ?: 1
+                val url = if (page == 1) "$KHI$path" else "$KHI$path?page=$page"
+                val html = khinsiderGet(url)
+
+                if (firstPage) {
+                    firstPage = false
+                    maxPage = footerMaxPage(html) ?: 1
+                }
+
+                // Parsing e filtro per lettera (il sito restituisce solo quella lettera, ma teniamo per sicurezza)
+                val raw = parseAlbumList(html, Int.MAX_VALUE, 0)
+                val filtered = raw.filter {
+                    it.title.firstOrNull()?.equals(letter, ignoreCase = true) == true
+                }.let { enrichWithCovers(it) }
+
+                val firstId = filtered.firstOrNull()?.id
+                val shelves = if (filtered.isEmpty()) emptyList()
+                else listOf(Shelf.Lists.Items(id = "letter_$letter", title = letter.toString(), list = filtered))
+
+                val next = when {
+                    firstId == null || firstId == prevFirst -> null
+                    page < maxPage -> { prevFirst = firstId; (page + 1).toString() }
+                    else -> null
+                }
+                if (firstId != null) prevFirst = firstId
+                Page(shelves, next)
+            }
+            paged.toFeedData()
+        }
+    }
+
+    // ---------- ALBUM SHELF (home) ----------
+    private suspend fun albumsShelf(
+        id: String, title: String, path: String,
+        preview: Int = 12, cookie: String? = null,
+    ): Shelf? {
+        val albums = runCatching { scrapeAlbumList("$KHI$path", preview, cookie) }.getOrDefault(emptyList())
+        if (albums.isEmpty()) return null
+        return Shelf.Lists.Items(
+            id = id,
+            title = title,
+            list = albums,
+        )
+    }
+
+    // ---------- LOGIN ----------
     private var user: User? = null
     private var cookie: String? = null
 
@@ -933,18 +917,11 @@ private val songAddCandidates = listOf(
 
     override suspend fun getCurrentUser(): User? = user
 
-    /**
-     * Login programmatico su XenForo:
-     * 1) GET della pagina di login -> cookie di sessione + _xfToken del form
-     * 2) POST delle credenziali + token -> Set-Cookie con xf_user se riuscito
-     * 3) verifica sessione su /cp/favorites
-     */
     override suspend fun onLogin(key: String, data: Map<String, String?>): List<User> {
         val username = data["username"]?.trim().orEmpty()
         val password = data["password"].orEmpty()
         if (username.isEmpty() || password.isEmpty()) throw Exception("Inserisci username e password")
 
-        // 1) GET pagina di login
         val loginPageUrl = "$KHI/forums/index.php?login/&redirect=%2Fcp%2Favorites"
         val firstReq = Request.Builder().url(loginPageUrl).header("User-Agent", UA).build()
         val firstRes = client.newCall(firstReq).await()
@@ -957,12 +934,8 @@ private val songAddCandidates = listOf(
             ?.let { Regex("""value=["']([^"']+)""").find(it)?.groupValues?.get(1) }
             ?: Regex("""<input[^>]+value=["']([^"']+)["'][^>]*name=["']_xfToken["']""", RegexOption.IGNORE_CASE)
                 .find(loginHtml)?.groupValues?.get(1)
-            ?: throw Exception(
-                "Login: token del form non trovato. Il sito probabilmente mostra una verifica " +
-                    "anti-bot (Cloudflare): riprova tra qualche minuto."
-            )
+            ?: throw Exception("Login: token del form non trovato. Il sito probabilmente mostra una verifica anti-bot.")
 
-        // 2) POST credenziali
         val body = "login=${URLEncoder.encode(username, "UTF-8")}" +
             "&password=${URLEncoder.encode(password, "UTF-8")}" +
             "&remember=1" +
@@ -989,17 +962,14 @@ private val songAddCandidates = listOf(
             throw Exception("Login non riuscito (HTTP $code). Controlla username e password.")
         }
 
-        // 3) verifica sessione sul sito principale
         val session2 = warmUpSession(session)
         val (loggedIn, mainHtml) = checkMainSession(session2)
         if (!loggedIn) throw Exception("Login non riuscito: impossibile verificare la sessione.")
 
-        // Nome utente reale (se estraibile con certezza), altrimenti etichetta generica.
         val accountHtml = runCatching {
             getPageWithCookie("$KHI/forums/index.php?account/", session2)
         }.getOrDefault("")
         val name = parseUsername(mainHtml, accountHtml)
-        println("khinsider-login: nome rilevato = ${name ?: "NONE (fallback)"}")
         val displayName = name ?: t("login_ok")
 
         return listOf(
@@ -1015,7 +985,6 @@ private val songAddCandidates = listOf(
     override fun setLoginUser(user: User?) {
         this.user = user
         this.cookie = user?.extras?.get("cookie")
-        // Cambio utente/logout: la prossima volta preferiti e playlist verranno riscaricati.
         synchronized(favoriteSlugs) {
             favoriteSlugs.clear()
             cachedFavorites.clear()
@@ -1027,11 +996,10 @@ private val songAddCandidates = listOf(
         }
     }
 
-    /** GET con cookie, senza seguire i redirect. Restituisce (loggato?, HTML della pagina). */
     private suspend fun checkMainSession(cookie: String): Pair<Boolean, String> = runCatching {
         if (!cookie.contains("xf_session")) return@runCatching false to ""
         val request = Request.Builder()
-            .url("https://downloads.khinsider.com/cp/favorites")
+            .url("$KHI/cp/favorites")
             .header("User-Agent", UA)
             .header("Cookie", cookie)
             .build()
@@ -1044,7 +1012,6 @@ private val songAddCandidates = listOf(
         (code == 200 && !loggedOut) to body
     }.getOrDefault(false to "")
 
-    /** GET con cookie, seguendo i redirect (per la pagina account del forum). */
     private suspend fun getPageWithCookie(url: String, cookie: String): String {
         val request = Request.Builder().url(url)
             .header("User-Agent", UA)
@@ -1056,58 +1023,38 @@ private val songAddCandidates = listOf(
         return body
     }
 
-    /**
-     * Cerca il nome utente reale. SOLO pattern specifici e verificati: il link profilo
-     * XenForo /members/{nome}.{id}/ e gli elementi con class="username". NIENTE regex
-     * generiche su "menu-header" (avevano agganciato "Direct Messages" — un elemento
-     * di navigazione, non lo username).
-     */
     private fun parseUsername(mainHtml: String, accountHtml: String): String? {
         val memberRe = Regex("""href="[^"]*/members/([^"/.]+)\.\d+/"""", RegexOption.IGNORE_CASE)
         for (html in listOf(accountHtml, mainHtml)) {
             memberRe.find(html)?.let {
                 val n = it.groupValues[1].trim()
-                if (n.isNotBlank()) {
-                    println("khinsider-login: username da members link: $n")
-                    return n
-                }
+                if (n.isNotBlank()) return n
             }
         }
         val usernameRe = Regex("""class="username">([^<]+)</span>""")
         for (html in listOf(accountHtml, mainHtml)) {
             usernameRe.find(html)?.let {
                 val n = it.groupValues[1].trim()
-                if (n.isNotBlank()) {
-                    println("khinsider-login: username da class=username: $n")
-                    return n
-                }
+                if (n.isNotBlank()) return n
             }
         }
         val headerRe = Regex("""class="menu-header-main">([^<]+)</span>""")
         for (html in listOf(accountHtml, mainHtml)) {
             headerRe.find(html)?.let {
                 val n = it.groupValues[1].trim()
-                if (n.isNotBlank()) {
-                    println("khinsider-login: username da menu-header-main: $n")
-                    return n
-                }
+                if (n.isNotBlank()) return n
             }
         }
         Regex("""Welcome(?:\s+back)?,\s*([^<!"']+)""", RegexOption.IGNORE_CASE).find(mainHtml)?.let {
             val n = it.groupValues[1].trim()
-            if (n.isNotBlank()) {
-                println("khinsider-login: username da Welcome: $n")
-                return n
-            }
+            if (n.isNotBlank()) return n
         }
         return null
     }
 
-    /** Visita la home del sito con i cookie del forum e restituisce i cookie aggiornati
-     *  (alcuni siti rilasciano un cookie di sessione proprio sulla prima pagina del sito principale). */
     private suspend fun warmUpSession(cookie: String): String = runCatching {
         var current = cookie
-        var url = "https://downloads.khinsider.com/"
+        var url = "$KHI/"
         repeat(5) {
             val request = Request.Builder().url(url)
                 .header("User-Agent", UA)
@@ -1120,7 +1067,7 @@ private val songAddCandidates = listOf(
             val code = response.code
             response.close()
             if (code !in 300..399 || location == null) return@runCatching current
-            url = if (location.startsWith("http")) location else "https://downloads.khinsider.com$location"
+            url = if (location.startsWith("http")) location else "$KHI$location"
         }
         current
     }.getOrDefault(cookie)
@@ -1136,18 +1083,15 @@ private val songAddCandidates = listOf(
         return map.entries.joinToString("; ") { "${it.key}=${it.value}" }
     }
 
-    // ---------- PREFERITI (mi piace / salva in libreria → favorites del sito) ----------
-
-    /** Carica i preferiti dal sito una volta sola per sessione, per lo stato di cuori e salvataggi. */
+    // ---------- PREFERITI ----------
     private suspend fun ensureFavorites() {
         val c = cookie ?: return
         synchronized(favoriteSlugs) { if (favoritesLoaded) return }
         refreshFavorites(c)
     }
 
-    /** Estrae album + mappa slug->albumid da UNA pagina di /cp/favorites. */
     private fun parseFavoritesPage(html: String): Pair<List<Album>, Map<String, String>> {
-        val favs = parseAlbumList(html, Int.MAX_VALUE)   // TUTTI gli album della pagina, niente limite 30
+        val favs = parseAlbumList(html, Int.MAX_VALUE)
         val albumPos = albumLinkRegex.findAll(html)
             .map { it.range.first to "/game-soundtracks/album/${it.groupValues[1].trim()}" }
             .toList()
@@ -1161,15 +1105,8 @@ private val songAddCandidates = listOf(
         return favs to map
     }
 
-    /**
-     * Sincronizza lo stato locale con /cp/favorites scaricando TUTTE le pagine
-     * (il sito pagina la lista: "Page 1 of N" con link ?page=N). Oltre la prima
-     * pagina gli album resterebbero invisibili in Libreria e col cuore spento.
-     * Se il sito non paginasse, il comportamento resta identico a prima.
-     * Restituisce la lista completa per la sezione Libreria.
-     */
     private suspend fun refreshFavorites(c: String, force: Boolean = false): List<Album> {
-    synchronized(favoriteSlugs) { if (!force && favoritesLoaded) return cachedFavorites.toList() }
+        synchronized(favoriteSlugs) { if (!force && favoritesLoaded) return cachedFavorites.toList() }
 
         val allAlbums = LinkedHashMap<String, Album>()
         val slugToId = mutableMapOf<String, String>()
@@ -1214,11 +1151,6 @@ private val songAddCandidates = listOf(
         return result
     }
 
-    /**
-     * L'endpoint di toggle usa l'albumid NUMERICO (es. 102359), che non è nei dati
-     * del mirror API: lo cerchiamo prima nella mappa ricavata da /cp/favorites,
-     * poi nella pagina album del sito (con più pattern e cache LRU).
-     */
     private suspend fun albumIdOf(albumId: String, c: String): String {
         synchronized(albumIdCache) { albumIdCache[albumId]?.let { return it } }
         synchronized(slugToAlbumId) { slugToAlbumId[albumId]?.let { return it } }
@@ -1226,18 +1158,11 @@ private val songAddCandidates = listOf(
         val html = runCatching { khinsiderGet(khiUrl(albumId), c) }.getOrDefault("")
         if (html.contains(">Log In") || html.contains("/forums/login")) throw ClientException.LoginRequired()
         val id = findAlbumIdInPage(html)
-            ?: throw Exception("albumid non trovato per $albumId: il sito potrebbe aver cambiato struttura")
+            ?: throw Exception("albumid non trovato per $albumId")
         synchronized(albumIdCache) { albumIdCache[albumId] = id }
         return id
     }
 
-    /**
-     * Cerca l'albumid numerico nella pagina album. La stellina è solo
-     * <i class="material-icons">favorite_border</i> e il click fa
-     * $.get('/cp/album_favorite_toggle', {albumid: N}) con N iniettato da PHP:
-     * il posto affidabile in cui l'id compare nell'HTML è il link di modifica
-     * /cp/edit_album_details?albumid=N (senza virgolette).
-     */
     private fun findAlbumIdInPage(html: String): String? {
         Regex("""album_favorite_toggle\?albumid=(\d+)""").find(html)?.let { return it.groupValues[1] }
         Regex("""albumid=(\d+)""", RegexOption.IGNORE_CASE).find(html)?.let { return it.groupValues[1] }
@@ -1258,7 +1183,6 @@ private val songAddCandidates = listOf(
         return synchronized(favoriteSlugs) { favoriteSlugs.contains(item.id) }
     }
 
-    /** Toggle sul sito SOLO se lo stato locale differisce da quello richiesto (evita doppi toggle). */
     private suspend fun setFavorite(item: EchoMediaItem, should: Boolean) {
         if (item !is Album) throw Exception("Solo gli album possono essere aggiunti ai preferiti")
         val c = cookie ?: throw ClientException.LoginRequired()
@@ -1280,7 +1204,7 @@ private val songAddCandidates = listOf(
         synchronized(favoriteSlugs) {
             if (should) {
                 favoriteSlugs.add(item.id)
-                slugToAlbumId[item.id] = albumId   // per i prossimi "rimuovi" senza rifetch
+                slugToAlbumId[item.id] = albumId
                 if (cachedFavorites.none { it.id == item.id }) cachedFavorites.add(0, item as Album)
             } else {
                 favoriteSlugs.remove(item.id)
@@ -1290,16 +1214,11 @@ private val songAddCandidates = listOf(
     }
 
     override suspend fun likeItem(item: EchoMediaItem, shouldLike: Boolean) = setFavorite(item, shouldLike)
-
     override suspend fun isItemLiked(item: EchoMediaItem): Boolean = isFavorite(item)
-
     override suspend fun saveToLibrary(item: EchoMediaItem, shouldSave: Boolean) = setFavorite(item, shouldSave)
-
     override suspend fun isItemSaved(item: EchoMediaItem): Boolean = isFavorite(item)
 
-    // ---------- PLAYLIST (richiede account PRO sul sito) ----------
-
-    /** Playlist lette una volta per sessione (come i preferiti). */
+    // ---------- PLAYLIST ----------
     private suspend fun ensurePlaylists(c: String): List<Playlist> {
         synchronized(cachedPlaylists) { if (playlistsLoaded) return cachedPlaylists.toList() }
         return refreshPlaylists(c)
@@ -1317,7 +1236,6 @@ private val songAddCandidates = listOf(
         return parsed
     }
 
-    /** Estrae le playlist dalla pagina /playlist/browse (righe di tabella). */
     private fun parsePlaylistPage(html: String): List<Playlist> {
         val result = mutableListOf<Playlist>()
         for (tr in Regex("""<tr>.*?</tr>""", RegexOption.DOT_MATCHES_ALL).findAll(html)) {
@@ -1327,7 +1245,7 @@ private val songAddCandidates = listOf(
                 .find(row)?.groupValues?.get(1)
                 ?.let { stripHtml(it) }
                 ?: continue
-            if (name.isBlank() || name.all { it.isDigit() }) continue   // ignora la cella del conteggio
+            if (name.isBlank() || name.all { it.isDigit() }) continue
             val count = Regex("""<td><a href="/playlist/[^"/]+"[^>]*>(\d+)</a></td>""")
                 .find(row)?.groupValues?.get(1)?.toLongOrNull()
             val cover = Regex("""<img[^>]+src="([^"]+)"""", RegexOption.IGNORE_CASE).find(row)?.groupValues?.get(1)
@@ -1335,7 +1253,7 @@ private val songAddCandidates = listOf(
                 id = "/playlist/$href",
                 title = name,
                 isEditable = true,
-                isPrivate = true,          // le playlist del sito sono private (link condivisibile)
+                isPrivate = true,
                 cover = cover?.let { imageUrl(it, shelfCoverSize)?.toImageHolder() },
                 trackCount = count,
                 subtitle = count?.let { "$it ${t("tracks")}" },
@@ -1345,12 +1263,10 @@ private val songAddCandidates = listOf(
         return result
     }
 
-    /** L'id NUMERICO della playlist ("/playlist/53984ydko" -> "53984"), usato da tutti gli endpoint. */
     private fun playlistNumericId(playlistId: String): String? =
         Regex("""/playlist/(\d+)""").find(playlistId)?.groupValues?.get(1)
 
     // ---------- PlaylistClient ----------
-
     override suspend fun loadPlaylist(playlist: Playlist): Playlist {
         val c = cookie ?: return playlist
         val cached = runCatching { ensurePlaylists(c) }.getOrDefault(emptyList())
@@ -1365,13 +1281,8 @@ private val songAddCandidates = listOf(
 
     override suspend fun loadFeed(playlist: Playlist): Feed<Shelf>? = null
 
-    /**
-     * Parser delle tracce della pagina playlist (struttura verificata):
-     * righe <tr songid="..." playlistid="..."> con link al file .mp3
-     * (doppio-encodato %2520, normalizzato da decodeAll all'uso),
-     * link album, durata e copertina.
-     */
-    private fun parsePlaylistTracks(html: String, playlist: Playlist): List<Track> {
+    // ---------- Playlist tracks (con FLAC) ----------
+    private suspend fun parsePlaylistTracks(html: String, playlist: Playlist): List<Track> {
         val out = mutableListOf<Track>()
         val pid = playlistNumericId(playlist.id) ?: ""
         val rowRe = Regex("""<tr songid="(\d+)"[^>]*>.*?</tr>""", RegexOption.DOT_MATCHES_ALL)
@@ -1398,6 +1309,7 @@ private val songAddCandidates = listOf(
                 .find(row)?.groupValues?.get(1)?.let { parseDuration(it) }
             val number = Regex("""<td align="right" style="padding-right: 8px;">(\d+)\.</td>""")
                 .find(row)?.groupValues?.get(1)?.toLongOrNull()
+
             val album = Album(
                 id = albumHref,
                 title = albumTitle,
@@ -1405,6 +1317,29 @@ private val songAddCandidates = listOf(
                 isLikeable = true,
                 isShareable = true,
             )
+
+            // FLAC: controllo dal mirror
+            var hasFlac = false
+            try {
+                val meta = albumMeta(albumHref)
+                hasFlac = meta["availableFormats"]?.jsonArray?.any {
+                    it.jsonPrimitive.content.equals("flac", true)
+                } ?: false
+            } catch (_: Exception) { }
+
+            val streamables = mutableListOf(
+                Streamable.server(id = trackHref, quality = 4, title = "MPEG")
+            )
+            if (hasFlac) {
+                streamables.add(Streamable.server(id = "$trackHref#flac", quality = 7, title = "FLAC"))
+            }
+            // Riordina in base alla preferenza
+            val sorted = if (preferFlac) {
+                streamables.sortedByDescending { it.title == "FLAC" }
+            } else {
+                streamables.sortedBy { it.title == "FLAC" }
+            }
+
             out += Track(
                 id = trackHref,
                 title = title,
@@ -1413,7 +1348,7 @@ private val songAddCandidates = listOf(
                 duration = duration,
                 albumOrderNumber = number,
                 isShareable = true,
-                streamables = listOf(Streamable.server(id = trackHref, quality = 4, title = "MP3")),
+                streamables = sorted,
                 extras = mapOf("songid" to sid, "playlistid" to pid),
             )
         }
@@ -1421,12 +1356,9 @@ private val songAddCandidates = listOf(
     }
 
     // ---------- PlaylistEditClient ----------
-
     override suspend fun listEditablePlaylists(track: Track?): List<Pair<Playlist, Boolean>> {
         val c = cookie ?: throw ClientException.LoginRequired()
         val list = runCatching { ensurePlaylists(c) }.getOrDefault(emptyList())
-        // "già nella playlist?" richiederebbe lo scan di ogni playlist:
-        // per ora false (il sito gestisce comunque i duplicati).
         return list.map { it to false }
     }
 
@@ -1441,7 +1373,7 @@ private val songAddCandidates = listOf(
         val code = response.code
         val location = response.header("Location")
         response.close()
-        synchronized(cachedPlaylists) { playlistsLoaded = false }   // la lista va ricaricata
+        synchronized(cachedPlaylists) { playlistsLoaded = false }
         if (location != null) {
             val id = Regex("""/playlist/([^"/?]+)""").find(location)?.groupValues?.get(1)
             if (id != null) {
@@ -1451,8 +1383,6 @@ private val songAddCandidates = listOf(
                 )
             }
         }
-        // Fallback: il sito non ha rediretto (o Location non è leggibile):
-        // ricarica la lista e cerca la nuova playlist per titolo.
         val list = refreshPlaylists(c)
         return list.firstOrNull { it.title == title }
             ?: throw Exception("Creazione playlist: non trovo '$title' dopo la creazione (HTTP $code)")
@@ -1475,12 +1405,6 @@ private val songAddCandidates = listOf(
         synchronized(cachedPlaylists) { playlistsLoaded = false }
     }
 
-        /**
-     * Aggiunge tracce a una playlist. Il nome esatto dell'endpoint e dei parametri
-     * non è verificabile da fuori (il JS del sito è impacchettato): si provano le
-     * combinazioni candidate finché il server risponde "1" (la prima risposta "1"
-     * È l'aggiunta riuscita), poi le si ricordano per le tracce successive.
-     */
     override suspend fun addTracksToPlaylist(
         playlist: Playlist, tracks: List<Track>, index: Int, new: List<Track>,
     ) {
@@ -1492,15 +1416,10 @@ private val songAddCandidates = listOf(
             if (endpoint != null) {
                 val url = "$KHI/playlist/$endpoint?$songAddParam1=$pid&$songAddParam2=$sid"
                 val (code, body) = ajaxGetStatus(url, c)
-                println("khinsider-playlist: add -> HTTP $code, body=${body.trim().take(80)}")
                 if (code !in 200..399 || body.trim() != "1") {
-                    throw Exception(
-                        "Aggiunta traccia '${track.title}' fallita (HTTP $code): " +
-                            "$url -> risposta: ${body.trim().take(120)}"
-                    )
+                    throw Exception("Aggiunta traccia '${track.title}' fallita (HTTP $code)")
                 }
             } else {
-                // Prima traccia: prova le combinazioni finché il server risponde "1".
                 var foundEndpoint: String? = null
                 var foundP1 = ""
                 var foundP2 = ""
@@ -1509,7 +1428,6 @@ private val songAddCandidates = listOf(
                     val (p1, p2) = params
                     val url = "$KHI/playlist/$cand?$p1=$pid&$p2=$sid"
                     val (code, body) = ajaxGetStatus(url, c)
-                    println("khinsider-playlist: probe $cand?$p1=$pid&$p2=$sid -> HTTP $code, body=${body.trim().take(60)}")
                     if (code in 200..399 && body.trim() == "1") {
                         foundEndpoint = cand
                         foundP1 = p1
@@ -1519,18 +1437,11 @@ private val songAddCandidates = listOf(
                     lastBody = body
                 }
                 if (foundEndpoint == null) {
-                    val title = Regex("""<title>([^<]*)</title>""", RegexOption.IGNORE_CASE)
-                        .find(lastBody)?.groupValues?.get(1)
-                    throw Exception(
-                        "Aggiunta traccia '${track.title}' fallita: nessuna combinazione ha risposto \"1\" " +
-                            "(provate: ${songAddCandidates.map { it.first }.distinct().joinToString(", ")}). " +
-                            "Ultima risposta: ${if (title != null) "titolo \"$title\"" else lastBody.trim().take(150)}"
-                    )
+                    throw Exception("Aggiunta traccia fallita: nessuna combinazione ha risposto \"1\"")
                 }
                 songAddEndpoint = foundEndpoint
                 songAddParam1 = foundP1
                 songAddParam2 = foundP2
-                println("khinsider-playlist: combinazione trovata = /$foundEndpoint?$foundP1&$foundP2")
             }
         }
         synchronized(cachedPlaylists) { playlistsLoaded = false }
@@ -1560,40 +1471,27 @@ private val songAddCandidates = listOf(
             ?: throw Exception("Traccia non trovata all'indice $fromIndex")
         val sid = track.extras["songid"]
             ?: throw Exception("songid mancante per la traccia '${track.title}' (riapri la playlist)")
-        // Lo script del sito invia order = posizione della riga (1-based, con header).
-        // Anche questo endpoint è AJAX: va chiamato con X-Requested-With.
         val url = "$KHI/playlist/song_order_update?order=${toIndex + 1}&songid=$sid&playlistid=$pid"
         val (code, body) = ajaxGetStatus(url, c)
-        println("khinsider-playlist: move -> HTTP $code, body=${body.trim().take(150)}")
-        if (code !in 200..399) throw Exception("Riordino traccia fallito (HTTP $code): $url")
+        if (code !in 200..399) throw Exception("Riordino traccia fallito (HTTP $code)")
         synchronized(cachedPlaylists) { playlistsLoaded = false }
     }
 
     // ---------- PlaylistEditPrivacyClient ----------
-
     override suspend fun setPrivacy(playlist: Playlist, isPrivate: Boolean) {
-        // Le playlist di khinsider sono sempre private (URL condivisibile con hash).
         throw Exception("Privacy playlist: il sito non offre playlist pubbliche")
     }
 
-    /**
-     * songid numerico di una traccia, letto dalla pagina album (div playlistAddTo).
-     * Fallback: se l'URL non combacia (formato diverso mirror/sito, album mancante
-     * nel modello), prova per POSIZIONE usando albumOrderNumber.
-     */
     private suspend fun songIdOf(track: Track, c: String): String {
-        // Se la traccia ha già il songid (es. letta da una playlist), usalo direttamente.
         track.extras["songid"]?.let { return it }
-
         val key = trackPath(track.id)
             ?: throw Exception("URL traccia non valido: ${track.id}")
         synchronized(songIdCache) { songIdCache[key]?.let { return it } }
 
-        // Album dalla traccia, o derivato dall'URL se il modello non lo porta.
         val albumId = track.album?.id
             ?: "/game-soundtracks/album/${key.removePrefix("/game-soundtracks/album/").substringBefore('/')}"
         val html = runCatching { khinsiderGet(khiUrl(albumId), c) }.getOrDefault("")
-        val entries = parseAlbumSongIds(html)   // (pathNormalizzato, songid) in ordine di riga
+        val entries = parseAlbumSongIds(html)
         val sid = entries.firstOrNull { it.first == key }?.second
             ?: track.albumOrderNumber?.let { n -> entries.getOrNull(n.toInt() - 1)?.second }
             ?: throw Exception("songid non trovato per '${track.title}' (serve un account PRO)")
@@ -1601,7 +1499,6 @@ private val songAddCandidates = listOf(
         return sid
     }
 
-    /** (path normalizzato, songid) per ogni riga della pagina album, in ordine. */
     private fun parseAlbumSongIds(html: String): List<Pair<String, String>> {
         val out = mutableListOf<Pair<String, String>>()
         for (tr in Regex("""<tr>.*?</tr>""", RegexOption.DOT_MATCHES_ALL).findAll(html)) {
@@ -1615,16 +1512,13 @@ private val songAddCandidates = listOf(
         return out
     }
 
-    // ---------- CONDIVISIONE ----------
-
+    // ---------- Condivisione ----------
     override suspend fun onShare(item: EchoMediaItem): String {
         val path = item.id
         return if (path.startsWith("http")) path else "$KHI$path"
     }
 
-    // ---------- CRONOLOGIA (locale + sito integrate) ----------
-
-    /** Registra l'apertura di un album nella cronologia locale (in memoria, volatile). */
+    // ---------- Cronologia ----------
     private fun recordHistory(album: Album) {
         synchronized(localHistory) {
             localHistory.remove(album.id)
@@ -1647,11 +1541,6 @@ private val songAddCandidates = listOf(
         }
     }
 
-    /**
-     * Cronologia integrata: prima gli album aperti nell'app (con tempo relativo),
-     * poi quelli registrati dal sito non ancora presenti, senza duplicati.
-     * Funziona anche senza login (mostra solo la parte locale).
-     */
     private suspend fun historyShelf(): Shelf? {
         val local: List<Album> = synchronized(localHistory) {
             localHistory.values.sortedByDescending { it.first }.map { (ts, a) ->
@@ -1669,21 +1558,17 @@ private val songAddCandidates = listOf(
         return Shelf.Lists.Items(id = "lib_history", title = t("history"), list = merged.values.toList())
     }
 
-    // ---------- LIBRERIA ----------
-
+    // ---------- Libreria ----------
     override suspend fun loadLibraryFeed(): Feed<Shelf> {
         val shelves = mutableListOf<Shelf>()
         val c = cookie
         if (c != null) {
-            // I preferiti vengono scaricati una volta sola e riusati sia per la
-            // sezione sia per lo stato di cuore/salvataggio (niente doppia richiesta).
             val favs = runCatching { refreshFavorites(c, force = true) }.getOrDefault(emptyList())
             val favsWithCovers = enrichWithCovers(favs)
             if (favsWithCovers.isNotEmpty()) {
                 shelves += Shelf.Lists.Items(id = "lib_favs", title = t("my_favs"), list = favsWithCovers)
             }
         }
-        // Cronologia: locale + sito in un'unica sezione, visibile anche senza login.
         historyShelf()?.let { shelves += it }
         if (c != null) {
             albumsShelf("lib_uploads", t("my_uploads"), "/cp/uploads", 30, c)?.let { shelves += it }
@@ -1698,7 +1583,6 @@ private val songAddCandidates = listOf(
     }
 
     // ---------- Ricerca ----------
-
     private suspend fun latestShelves(): List<Shelf> {
         val json = getJson(apiUrl("/api/latest-home"))
         val albums = runCatching {
@@ -1712,16 +1596,12 @@ private val songAddCandidates = listOf(
         if (query.isBlank()) {
             return@withContext Feed(listOf()) { latestShelves().toFeedData() }
         }
-        // 1) ricerca normale sul mirror
         val albums = runCatching {
             getJson(apiUrl("/api/search", mapOf("q" to query))).jsonObject
                 .get("items")?.jsonArray?.mapNotNull { it.jsonObject.toAlbumItem() }
         }.getOrNull().orEmpty()
 
-        // 2) impariamo i titoli visti (per le prossime ricerche fuzzy)
         albums.forEach { item -> FuzzyIndex.add(item.id, item.title) }
-
-        // 3) se l'API non trova nulla, fallback fuzzy sul catalogo locale
         val results = if (albums.isNotEmpty()) albums else FuzzyIndex.search(query)
 
         val shelves = if (results.isEmpty()) emptyList()
@@ -1730,14 +1610,6 @@ private val songAddCandidates = listOf(
     }
 
     // ---------- Album ----------
-
-    // Cache LRU (max 20 album) dei metadati: evita di riscaricare l'album
-    // a ogni tap quando si alternano pochi album di fila. Solo le risposte
-    // riuscite vengono memorizzate (niente "0 tracce" da fallimenti transitori).
-    private val albumMetaCache = object : LinkedHashMap<String, JsonObject>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, JsonObject>?): Boolean = size > 20
-    }
-
     private suspend fun albumMeta(id: String): JsonObject {
         synchronized(albumMetaCache) { albumMetaCache[id]?.let { return it } }
         val json = runCatching {
@@ -1748,20 +1620,17 @@ private val songAddCandidates = listOf(
     }
 
     override suspend fun loadAlbum(album: Album): Album {
-        recordHistory(album)   // apertura album → cronologia locale
+        recordHistory(album)
         return albumMeta(album.id).toAlbumDetails(album)
     }
 
     override suspend fun loadTracks(album: Album): Feed<Track>? {
         val mirror = runCatching { albumMeta(album.id).toTracks(album) }.getOrDefault(emptyList())
         if (mirror.isNotEmpty()) return mirror.toFeed()
-        // Fallback: mirror vuoto/assente -> tracce dalla pagina album del sito,
-        // così l'album si apre SEMPRE con le sue tracce (mai "0 tracce").
         val html = runCatching { khinsiderGet(khiUrl(album.id)) }.getOrDefault("")
         return parseAlbumPageTracks(html, album).toFeed()
     }
 
-    /** Tracce dalla pagina album del sito (struttura verificata sulla pagina reale). */
     private fun parseAlbumPageTracks(html: String, album: Album): List<Track> {
         val out = mutableListOf<Track>()
         for (tr in Regex("""<tr>.*?</tr>""", RegexOption.DOT_MATCHES_ALL).findAll(html)) {
@@ -1777,6 +1646,19 @@ private val songAddCandidates = listOf(
                 .find(row)?.groupValues?.get(1)?.let { parseDuration(it) }
             val number = Regex("""<td align="right" style="padding-right: 8px;">(\d+)\.</td>""")
                 .find(row)?.groupValues?.get(1)?.toLongOrNull()
+
+            val streamables = mutableListOf(
+                Streamable.server(id = mp3, quality = 4, title = "MPEG")
+            )
+            if (flac != null) {
+                streamables.add(Streamable.server(id = flac, quality = 7, title = "FLAC"))
+            }
+            val sorted = if (preferFlac) {
+                streamables.sortedByDescending { it.title == "FLAC" }
+            } else {
+                streamables.sortedBy { it.title == "FLAC" }
+            }
+
             out += Track(
                 id = mp3,
                 title = title,
@@ -1785,8 +1667,7 @@ private val songAddCandidates = listOf(
                 duration = duration,
                 albumOrderNumber = number,
                 isShareable = true,
-                streamables = listOf(Streamable.server(id = mp3, quality = 4, title = "MP3")) +
-                    (if (flac != null) listOf(Streamable.server(id = flac, quality = 7, title = "FLAC")) else emptyList()),
+                streamables = sorted,
             )
         }
         return out
@@ -1795,39 +1676,30 @@ private val songAddCandidates = listOf(
     override suspend fun loadFeed(album: Album): Feed<Shelf>? = null
 
     // ---------- Traccia ----------
-
     override suspend fun loadTrack(track: Track, isDownload: Boolean): Track = track
 
     override suspend fun loadStreamableMedia(
-    streamable: Streamable, isDownload: Boolean,
-): Streamable.Media {
-    val id = streamable.id
-    val isFlac = id.endsWith("#flac")
-    val pageUrl = if (isFlac) id.removeSuffix("#flac") else id
-    val cacheKey = id
+        streamable: Streamable, isDownload: Boolean,
+    ): Streamable.Media {
+        val id = streamable.id
+        val isFlac = id.endsWith("#flac")
+        val pageUrl = if (isFlac) id.removeSuffix("#flac") else id
+        val cacheKey = id
 
-    println("🎵 loadStreamableMedia: pageUrl = $pageUrl")
-    println("🎵 loadStreamableMedia: isFlac = $isFlac")
+        val direct = audioCache[cacheKey] ?: runCatching {
+            resolveAudio(pageUrl, if (isFlac) "flac" else "mp3")
+        }.getOrElse {
+            if (isFlac) resolveAudio(pageUrl, "mp3") else throw it
+        }.also { audioCache[cacheKey] = it }
 
-    val direct = audioCache[cacheKey] ?: runCatching {
-        resolveAudio(pageUrl, if (isFlac) "flac" else "mp3")
-    }.getOrElse {
-        if (isFlac) resolveAudio(pageUrl, "mp3") else throw it
-    }.also { audioCache[cacheKey] = it }
-
-    println("🎵 loadStreamableMedia: direct = $direct")
-
-    // NON decodificare! Usa l'URL così com'è (già doppiamente codificato)
-    val finalUrl = downloadUrl(direct)
-    println("🎵 loadStreamableMedia: finalUrl = $finalUrl")
-
-    return finalUrl.toServerMedia()
-}
+        val finalUrl = downloadUrl(direct)
+        return finalUrl.toServerMedia()
+    }
 
     override suspend fun loadFeed(track: Track): Feed<Shelf> = emptyList<Shelf>().toFeed()
 }
 
-/** Indice fuzzy in memoria dei titoli degli album. Thread-safe. */
+// ---------- Indice fuzzy ----------
 object FuzzyIndex {
     private class Entry(val id: String, val title: String, val norm: String)
     private val entries = mutableListOf<Entry>()
@@ -1845,7 +1717,7 @@ object FuzzyIndex {
         val scored = mutableListOf<Pair<Double, Entry>>()
         synchronized(this) {
             for (e in entries) {
-                if (qBigrams.none { e.norm.contains(it) }) continue // prefilter veloce
+                if (qBigrams.none { e.norm.contains(it) }) continue
                 val sim = similarity(q, e.norm)
                 if (sim >= 0.55) scored += sim to e
             }
@@ -1878,7 +1750,6 @@ object FuzzyIndex {
         return 1.0 - dist.toDouble() / maxOf(a.length, b.length, 1)
     }
 
-    /** Damerau-Levenshtein, variante Optimal String Alignment. */
     private fun damerauLevenshtein(a: String, b: String): Int {
         val m = a.length
         val n = b.length
