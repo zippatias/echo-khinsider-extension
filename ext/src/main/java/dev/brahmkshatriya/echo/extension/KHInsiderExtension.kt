@@ -693,9 +693,7 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
 
             if (maxPage <= 1) {
                 val items = enrichWithCovers(parseAlbumList(html, 600, skipFirst))
-                return@Feed PagedData.Single {
-                    listOf<Shelf>(Shelf.Lists.Items(id = "single", title = "", list = items))
-                }.toFeedData()
+                return@Feed listOf<Shelf>(Shelf.Lists.Items(id = "single", title = "", list = items)).toFeedData()
             }
 
             val categories = (1..maxPage).map { page ->
@@ -705,16 +703,14 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
                     feed = singlePageFeed(path, page, skipFirst)
                 )
             }
-            PagedData.Single {
-                listOf<Shelf>(
-                    Shelf.Lists.Categories(
-                        id = "page_buttons",
-                        title = "Page 1…$maxPage",
-                        list = categories,
-                        type = Shelf.Lists.Type.Grid
-                    )
+            listOf<Shelf>(
+                Shelf.Lists.Categories(
+                    id = "page_buttons",
+                    title = "Page 1…$maxPage",
+                    list = categories,
+                    type = Shelf.Lists.Type.Grid
                 )
-            }.toFeedData(
+            ).toFeedData(
                 buttons = Feed.Buttons(showSearch = true, showSort = false, showPlayAndShuffle = false)
             )
         }
@@ -727,7 +723,7 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
             val items = enrichWithCovers(parseAlbumList(html, 600, if (page == 1) skipFirst else 0))
             val shelves = if (items.isEmpty()) emptyList()
             else listOf(Shelf.Lists.Items(id = "pg_$page", title = "${t("page")} $page", list = items))
-            PagedData.Single { shelves }.toFeedData()
+            shelves.toFeedData()
         }
     }
 
@@ -820,16 +816,14 @@ class KHInsiderExtension : ExtensionClient, HomeFeedClient, SearchFeedClient, Al
             )
         }
         return Feed(emptyList()) {
-            PagedData.Single {
-                listOf<Shelf>(
-                    Shelf.Lists.Categories(
-                        id = "alpha_grid",
-                        title = "A – Z",
-                        list = letters,
-                        type = Shelf.Lists.Type.Grid
-                    )
+            listOf<Shelf>(
+                Shelf.Lists.Categories(
+                    id = "alpha_grid",
+                    title = "A – Z",
+                    list = letters,
+                    type = Shelf.Lists.Type.Grid
                 )
-            }.toFeedData(
+            ).toFeedData(
                 buttons = Feed.Buttons(showSearch = false, showSort = false, showPlayAndShuffle = false)
             )
         }
